@@ -21,9 +21,26 @@
 // PLAIN, CRAM-MD5 and DIGESTMD5 authentication added by David Johns
 //
 // Revision History:
-// - Started with Revion 6 in code project http://www.codeproject.com/script/Articles/ListVersions.aspx?aid=98355
-//   (Also called code version 1.9)
-// - Updated to all fixes reported as of 23 Jun 2011:
+// - Version 2.1: Updated with fixes reported as of 26 Mar 2012
+//     > Fixed issue in main.cpp with referring to USE_TLS in the wrong scope discussed here: http://www.codeproject.com/Messages/4151405/Re-USE_SSL-no-member-of-CSmtp.aspx
+//       - Thanks to Alan P Brown!
+//     > Added modifications to allow it to compile in Debian Linux discussed here: http://www.codeproject.com/Messages/4132697/linux-port-patch.aspx
+//       - Thanks to Oleg Dolgov!
+//     > Added ability to change the character set, inspired by this post: http://www.codeproject.com/Messages/4238701/Re-The-subject-contains-the-Chinese-letters-could-.aspx
+//       - Thanks to LeonHuang0726 and John TWC for the suggestion!
+//     > Added ability to request a read receipt by calling SetReadReceipt as proposed here: http://www.codeproject.com/Messages/3938944/Disposition-Notification-To.aspx
+//       - Thanks to Gospa for the suggestion!
+//     > Added check for Linux when adding paths of attachments in the MIME header as suggested here: http://www.codeproject.com/Messages/4357144/portability-bug-w-attachment-name.aspx
+//       - Thanks to Spike!
+//     > Switched method of setting private std::string variables to use the = operator as suggested here: http://www.codeproject.com/Messages/4356937/portability-bugs-w-std-string-and-exceptions.aspx
+//       - Thanks to Spike!
+//     > Added SetLocalHostName function proposed here: http://www.codeproject.com/Messages/4092347/bug-fixes-GetLocalHostName-Send.aspx
+//       - Thanks to jerko!
+//     > Added the modifications to allow it to compile in Linux described here: http://www.codeproject.com/Messages/3878620/My-vote-of-5.aspx
+//       - Thanks to korisk!
+//     > Added the fix that corrects behavior when m_sNameFrom is empty described here: http://www.codeproject.com/Messages/4196071/Bug-Mail-sent-by-mail-domain-com.aspx
+//       - Thanks to agenua.grupoi68!
+// - Version 2.0: Updated to all fixes reported as of 23 Jun 2011:
 //     > Added the m_bAuthenticate member variable to be able to disable authentication
 //       even though it may be supported by the server. It defaults to true so if it is
 //       not set the library will act as it would have before the addition.
@@ -38,6 +55,7 @@
 //       - Thanks to Karpov Andrey!
 //     > Added fixes described here: http://www.codeproject.com/Messages/3587166/Re-Possible-Solution-To-Misc-EHLO-Errors.aspx
 //       - Thanks to Jakub Piwowarczyk!
+// - Version 1.9: Started with Revion 6 in code project http://www.codeproject.com/script/Articles/ListVersions.aspx?aid=98355
 ////////////////////////////////////////////////////////////////////////////////
 
 #include "CSmtp.h"
@@ -46,9 +64,11 @@
 
 #include <cassert>
 
+#ifndef LINUX
 //Add "openssl-0.9.8l\out32" to Additional Library Directories
 #pragma comment(lib, "ssleay32.lib")
 #pragma comment(lib, "libeay32.lib")
+#endif
 
 
 Command_Entry command_list[] = 
@@ -74,7 +94,7 @@ Command_Entry command_list[] =
 Command_Entry* FindCommandEntry(SMTP_COMMAND command)
 {
 	Command_Entry* pEntry = NULL;
-	for(int i = 0; i < sizeof(command_list)/sizeof(command_list[0]); ++i)
+	for(size_t i = 0; i < sizeof(command_list)/sizeof(command_list[0]); ++i)
 	{
 		if(command_list[i].command == command)
 		{
@@ -161,7 +181,7 @@ unsigned char* CharToUnsignedChar(const char *strIn)
 
 CSmtp::CSmtp()
 {
-	hSocket = NULL;
+	hSocket = INVALID_SOCKET;
 	m_bConnected = false;
 	m_iXPriority = XPRIORITY_NORMAL;
 	m_iSMTPSrvPort = 0;
@@ -180,16 +200,9 @@ CSmtp::CSmtp()
 	}
 #endif
 
-	char* str = NULL;
-	if((str = new char[255]) == NULL)
-		throw ECSmtp(ECSmtp::LACK_OF_MEMORY);
-	if(gethostname(str,255) == SOCKET_ERROR)
-	{
-		delete[] str;
-		throw ECSmtp(ECSmtp::WSA_HOSTNAME);
-	}
-	m_sLocalHostName.insert(0,str);
-	delete[] str;
+	char hostname[255];
+	if(gethostname((char *) &hostname, 255) == SOCKET_ERROR) throw ECSmtp(ECSmtp::WSA_HOSTNAME);
+	m_sLocalHostName = hostname;
 	
 	if((RecvBuf = new char[BUFFER_SIZE]) == NULL)
 		throw ECSmtp(ECSmtp::LACK_OF_MEMORY);
@@ -201,6 +214,9 @@ CSmtp::CSmtp()
 	m_ctx = NULL;
 	m_ssl = NULL;
 	m_bHTML = false;
+	m_bReadReceipt = false;
+
+	m_sCharSet = "US-ASCII";
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -250,7 +266,7 @@ CSmtp::~CSmtp()
 void CSmtp::AddAttachment(const char *Path)
 {
 	assert(Path);
-	Attachments.insert(Attachments.end(),Path);
+	Attachments.insert(Attachments.end(), Path);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -271,8 +287,9 @@ void CSmtp::AddRecipient(const char *email, const char *name)
 		throw ECSmtp(ECSmtp::UNDEF_RECIPIENT_MAIL);
 
 	Recipient recipient;
-	recipient.Mail.insert(0,email);
-	name!=NULL ? recipient.Name.insert(0,name) : recipient.Name.insert(0,"");
+	recipient.Mail = email;
+	if(name!=NULL) recipient.Name = name;
+	else recipient.Name.empty();
 
 	Recipients.insert(Recipients.end(), recipient);   
 }
@@ -295,8 +312,9 @@ void CSmtp::AddCCRecipient(const char *email, const char *name)
 		throw ECSmtp(ECSmtp::UNDEF_RECIPIENT_MAIL);
 
 	Recipient recipient;
-	recipient.Mail.insert(0,email);
-	name!=NULL ? recipient.Name.insert(0,name) : recipient.Name.insert(0,"");
+	recipient.Mail = email;
+	if(name!=NULL) recipient.Name = name;
+	else recipient.Name.empty();
 
 	CCRecipients.insert(CCRecipients.end(), recipient);
 }
@@ -319,8 +337,9 @@ void CSmtp::AddBCCRecipient(const char *email, const char *name)
 		throw ECSmtp(ECSmtp::UNDEF_RECIPIENT_MAIL);
 
 	Recipient recipient;
-	recipient.Mail.insert(0,email);
-	name!=NULL ? recipient.Name.insert(0,name) : recipient.Name.insert(0,"");
+	recipient.Mail = email;
+	if(name!=NULL) recipient.Name = name;
+	else recipient.Name.empty();
 
 	BCCRecipients.insert(BCCRecipients.end(), recipient);
 }
@@ -338,7 +357,7 @@ void CSmtp::AddBCCRecipient(const char *email, const char *name)
 ////////////////////////////////////////////////////////////////////////////////
 void CSmtp::AddMsgLine(const char* Text)
 {
-	MsgBody.insert(MsgBody.end(),Text);
+	MsgBody.insert(MsgBody.end(), Text);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -483,7 +502,7 @@ void CSmtp::Send()
 	// ***** CONNECTING TO SMTP SERVER *****
 
 	// connecting to remote host if not already connected:
-	if(hSocket==NULL)
+	if(hSocket==INVALID_SOCKET)
 	{
 		if(!ConnectRemoteServer(m_sSMTPSrvName.c_str(), m_iSMTPSrvPort, m_type, m_bAuthenticate))
 			throw ECSmtp(ECSmtp::WSA_INVALID_SOCKET);
@@ -565,11 +584,19 @@ void CSmtp::Send()
 
 			sprintf(SendBuf,"--%s\r\n",BOUNDARY_TEXT);
 			strcat(SendBuf,"Content-Type: application/x-msdownload; name=\"");
+#ifndef LINUX
 			strcat(SendBuf,&FileName[Attachments[FileId].find_last_of("\\") + 1]);
+#else
+			strcat(SendBuf,&FileName[Attachments[FileId].find_last_of("/") + 1]);
+#endif
 			strcat(SendBuf,"\"\r\n");
 			strcat(SendBuf,"Content-Transfer-Encoding: base64\r\n");
 			strcat(SendBuf,"Content-Disposition: attachment; filename=\"");
+#ifndef LINUX
 			strcat(SendBuf,&FileName[Attachments[FileId].find_last_of("\\") + 1]);
+#else
+			strcat(SendBuf,&FileName[Attachments[FileId].find_last_of("/") + 1]);
+#endif
 			strcat(SendBuf,"\"\r\n");
 			strcat(SendBuf,"\r\n");
 
@@ -650,10 +677,10 @@ void CSmtp::Send()
 //      AUTHOR: Jakub Piwowarczyk
 // AUTHOR/DATE: JP 2010-01-28
 ////////////////////////////////////////////////////////////////////////////////
-bool CSmtp::ConnectRemoteServer(const char *szServer, const unsigned short nPort_, 
+bool CSmtp::ConnectRemoteServer(const char* szServer, const unsigned short nPort_/*=0*/, 
 								SMTP_SECURITY_TYPE securityType/*=DO_NOT_SET*/,
-								bool authenticate/*=true*/, const char *login/*=NULL*/,
-								const char *password/*=NULL*/)
+								bool authenticate/*=true*/, const char* login/*=NULL*/,
+								const char* password/*=NULL*/)
 {
 	unsigned short nPort = 0;
 	LPSERVENT lpServEnt;
@@ -662,7 +689,6 @@ bool CSmtp::ConnectRemoteServer(const char *szServer, const unsigned short nPort
 	fd_set fdwrite,fdexcept;
 	timeval timeout;
 	int res = 0;
-	bool conected=false;
 
 	try
 	{
@@ -963,7 +989,7 @@ bool CSmtp::ConnectRemoteServer(const char *szServer, const unsigned short nPort
 
 				//Create a cnonce
 				char cnonce[17], nc[9];
-				sprintf(cnonce, "%x", time(NULL));
+				sprintf(cnonce, "%x", (unsigned int) time(NULL));
 
 				//Set nonce count
 				sprintf(nc, "%08d", 1);
@@ -973,7 +999,11 @@ bool CSmtp::ConnectRemoteServer(const char *szServer, const unsigned short nPort
 
 				//Get server address and set uri
 				//Skip this step during test
+#ifdef __linux__
+				socklen_t len;
+#else
 				int len;
+#endif
 				struct sockaddr_storage addr;
 				len = sizeof addr;
 				if(!getpeername(hSocket, (struct sockaddr*)&addr, &len))
@@ -1142,7 +1172,7 @@ void CSmtp::DisconnectRemoteServer()
 		closesocket(hSocket);
 #endif
 	}
-	hSocket = NULL;
+	hSocket = INVALID_SOCKET;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1241,16 +1271,13 @@ void CSmtp::FormatHeader(char* header)
 																								timeinfo->tm_sec); 
 	
 	// From: <SP> <sender>  <SP> "<" <sender-email> ">" <CRLF>
-	if(!m_sMailFrom.size())
-		throw ECSmtp(ECSmtp::UNDEF_MAIL_FROM);
+	if(!m_sMailFrom.size()) throw ECSmtp(ECSmtp::UNDEF_MAIL_FROM);
+	 
 	strcat(header,"From: ");
-	if(m_sNameFrom.size())
-		strcat(header, m_sNameFrom.c_str());
+	if(m_sNameFrom.size()) strcat(header, m_sNameFrom.c_str());
+	 
 	strcat(header," <");
-	if(m_sNameFrom.size())
-		strcat(header,m_sMailFrom.c_str());
-	else
-		strcat(header,"mail@domain.com");
+	strcat(header,m_sMailFrom.c_str());
 	strcat(header, ">\r\n");
 
 	// X-Mailer: <SP> <xmailer-app> <CRLF>
@@ -1266,6 +1293,15 @@ void CSmtp::FormatHeader(char* header)
 	{
 		strcat(header, "Reply-To: ");
 		strcat(header, m_sReplyTo.c_str());
+		strcat(header, "\r\n");
+	}
+
+	// Disposition-Notification-To: <SP> <reverse-path or sender-email> <CRLF>
+	if(m_bReadReceipt)
+	{
+		strcat(header, "Disposition-Notification-To: ");
+		if(m_sReplyTo.size()) strcat(header, m_sReplyTo.c_str());
+		else strcat(header, m_sNameFrom.c_str());
 		strcat(header, "\r\n");
 	}
 
@@ -1319,8 +1355,10 @@ void CSmtp::FormatHeader(char* header)
 	strcat(header,"MIME-Version: 1.0\r\n");
 	if(!Attachments.size())
 	{ // no attachments
-		if(m_bHTML) strcat(header,"Content-Type: text/html; charset=\"US-ASCII\"\r\n");
-		else strcat(header,"Content-type: text/plain; charset=\"US-ASCII\"\r\n");
+		if(m_bHTML) strcat(header, "Content-Type: text/html; charset=\"");
+		else strcat(header, "Content-type: text/plain; charset=\"");
+		strcat(header, m_sCharSet.c_str());
+		strcat(header, "\"\r\n");
 		strcat(header,"Content-Transfer-Encoding: 7bit\r\n");
 		strcat(SendBuf,"\r\n");
 	}
@@ -1334,8 +1372,10 @@ void CSmtp::FormatHeader(char* header)
 		strcat(SendBuf,"--");
 		strcat(SendBuf,BOUNDARY_TEXT);
 		strcat(SendBuf,"\r\n");
-		if(m_bHTML) strcat(SendBuf,"Content-type: text/html; charset=US-ASCII\r\n");
-		else strcat(SendBuf,"Content-type: text/plain; charset=US-ASCII\r\n");
+		if(m_bHTML) strcat(SendBuf,"Content-type: text/html; charset=");
+		else strcat(SendBuf,"Content-type: text/plain; charset=");
+		strcat(header, m_sCharSet.c_str());
+		strcat(header, "\r\n");
 		strcat(SendBuf,"Content-Transfer-Encoding: 7bit\r\n");
 		strcat(SendBuf,"\r\n");
 	}
@@ -1641,6 +1681,36 @@ unsigned int CSmtp::GetMsgLines() const
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+//        NAME: SetCharSet
+// DESCRIPTION: Allows the character set to be changed from default of US-ASCII. 
+//   ARGUMENTS: const char *sCharSet 
+// USES GLOBAL: m_sCharSet
+// MODIFIES GL: m_sCharSet
+//     RETURNS: none
+//      AUTHOR: David Johns
+// AUTHOR/DATE: DJ 2012-11-03
+////////////////////////////////////////////////////////////////////////////////
+void CSmtp::SetCharSet(const char *sCharSet)
+{
+    m_sCharSet = sCharSet;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+//        NAME: SetLocalHostName
+// DESCRIPTION: Allows the local host name to be set externally. 
+//   ARGUMENTS: const char *sLocalHostName 
+// USES GLOBAL: m_sLocalHostName
+// MODIFIES GL: m_sLocalHostName
+//     RETURNS: none
+//      AUTHOR: jerko
+// AUTHOR/DATE: J 2011-12-01
+////////////////////////////////////////////////////////////////////////////////
+void CSmtp::SetLocalHostName(const char *sLocalHostName)
+{
+    m_sLocalHostName = sLocalHostName;
+}
+
+////////////////////////////////////////////////////////////////////////////////
 //        NAME: SetXPriority
 // DESCRIPTION: Setting priority of the message.
 //   ARGUMENTS: CSmptXPriority priority - priority of the message (	XPRIORITY_HIGH,
@@ -1669,8 +1739,22 @@ void CSmtp::SetXPriority(CSmptXPriority priority)
 ////////////////////////////////////////////////////////////////////////////////
 void CSmtp::SetReplyTo(const char *ReplyTo)
 {
-	m_sReplyTo.erase();
-	m_sReplyTo.insert(0,ReplyTo);
+	m_sReplyTo = ReplyTo;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+//        NAME: SetReadReceipt
+// DESCRIPTION: Setting whether to request a read receipt.
+//   ARGUMENTS: bool requestReceipt - whether or not to request a read receipt
+// USES GLOBAL: m_bReadReceipt
+// MODIFIES GL: m_bReadReceipt
+//     RETURNS: none
+//      AUTHOR: David Johns
+// AUTHOR/DATE: DRJ 2012-11-03
+////////////////////////////////////////////////////////////////////////////////
+void CSmtp::SetReadReceipt(bool requestReceipt/*=true*/)
+{
+	m_bReadReceipt = requestReceipt;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1686,8 +1770,7 @@ void CSmtp::SetReplyTo(const char *ReplyTo)
 ////////////////////////////////////////////////////////////////////////////////
 void CSmtp::SetSenderMail(const char *EMail)
 {
-	m_sMailFrom.erase();
-	m_sMailFrom.insert(0,EMail);
+	m_sMailFrom = EMail;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1703,8 +1786,7 @@ void CSmtp::SetSenderMail(const char *EMail)
 ////////////////////////////////////////////////////////////////////////////////
 void CSmtp::SetSenderName(const char *Name)
 {
-	m_sNameFrom.erase();
-	m_sNameFrom.insert(0,Name);
+	m_sNameFrom = Name;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1720,8 +1802,7 @@ void CSmtp::SetSenderName(const char *Name)
 ////////////////////////////////////////////////////////////////////////////////
 void CSmtp::SetSubject(const char *Subject)
 {
-	m_sSubject.erase();
-	m_sSubject.insert(0,Subject);
+	m_sSubject = Subject;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1737,8 +1818,7 @@ void CSmtp::SetSubject(const char *Subject)
 ////////////////////////////////////////////////////////////////////////////////
 void CSmtp::SetXMailer(const char *XMailer)
 {
-	m_sXMailer.erase();
-	m_sXMailer.insert(0,XMailer);
+	m_sXMailer = XMailer;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1754,8 +1834,7 @@ void CSmtp::SetXMailer(const char *XMailer)
 ////////////////////////////////////////////////////////////////////////////////
 void CSmtp::SetLogin(const char *Login)
 {
-	m_sLogin.erase();
-	m_sLogin.insert(0,Login);
+	m_sLogin = Login;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1771,8 +1850,7 @@ void CSmtp::SetLogin(const char *Login)
 ////////////////////////////////////////////////////////////////////////////////
 void CSmtp::SetPassword(const char *Password)
 {
-	m_sPassword.erase();
-	m_sPassword.insert(0,Password);
+	m_sPassword = Password;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1790,8 +1868,7 @@ void CSmtp::SetPassword(const char *Password)
 void CSmtp::SetSMTPServer(const char* SrvName, const unsigned short SrvPort, bool authenticate)
 {
 	m_iSMTPSrvPort = SrvPort;
-	m_sSMTPSrvName.erase();
-	m_sSMTPSrvName.insert(0, SrvName);
+	m_sSMTPSrvName = SrvName;
 	m_bAuthenticate = authenticate;
 }
 

@@ -121,7 +121,7 @@ void MD5::update(FILE *file){
   unsigned char buffer[1024];
   int len;
 
-  while (len=fread(buffer, 1, 1024, file))
+  while ((len=fread(buffer, 1, 1024, file))!=0)
     update(buffer, len);
 
   fclose (file);
@@ -267,10 +267,11 @@ char *MD5::hex_digest(){
   int i;
   char *s= new char[33];
 
+  ::memset(s, 0, 33);	
   if (!finalized){
     cerr << "MD5::hex_digest:  Can't get digest if you haven't "<<
       "finalized the digest!" <<endl;
-    return "";
+    return s;
   }
 
   for (i=0; i<16; i++)

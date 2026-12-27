@@ -11,7 +11,7 @@
 #include <string.h>
 #include <assert.h>
 
-#ifdef LINUX
+#ifdef __linux__
 	#include <sys/types.h>
 	#include <sys/socket.h>
 	#include <sys/ioctl.h>
@@ -22,9 +22,18 @@
 	#include <stdio.h>
 	#include <iostream>
 
+	#include <openssl/ssl.h>
+
 	#define SOCKET_ERROR -1
 	#define INVALID_SOCKET -1
-	
+
+#ifndef HAVE__STRNICMP
+	#define HAVE__STRNICMP
+	#define _strnicmp strncasecmp
+#endif
+
+	#define OutputDebugStringA(buf)
+
 	typedef unsigned short WORD;
 	typedef int SOCKET;
 	typedef struct sockaddr_in SOCKADDR_IN;
@@ -32,14 +41,16 @@
 	typedef struct servent* LPSERVENT;
 	typedef struct in_addr* LPIN_ADDR;
 	typedef struct sockaddr* LPSOCKADDR;
+
+	#define LINUX
 #else
 	#include <winsock2.h>
 	#include <time.h>
 	#pragma comment(lib, "ws2_32.lib")
-#endif
 
-//Add "openssl-0.9.8l\inc32" to Additional Include Directories
-#include "openssl\ssl.h"
+	//Add "openssl-0.9.8l\inc32" to Additional Include Directories
+	#include "openssl\ssl.h"
+#endif
 
 #include "md5.h"
 
@@ -173,8 +184,8 @@ public:
 	void AddMsgLine(const char* text);
 	bool ConnectRemoteServer(const char* szServer, const unsigned short nPort_=0,
 							 SMTP_SECURITY_TYPE securityType=DO_NOT_SET,
-		                     bool authenticate=true, const char *login=NULL,
-							 const char *password=NULL);
+		                     bool authenticate=true, const char* login=NULL,
+							 const char* password=NULL);
 	void DisconnectRemoteServer();
 	void DelRecipients(void);
 	void DelBCCRecipients(void);
@@ -197,10 +208,13 @@ public:
 	const char* GetXMailer() const;
 	CSmptXPriority GetXPriority() const;
 	void Send();
+	void SetCharSet(const char *sCharSet);
+	void SetLocalHostName(const char *sLocalHostName);
 	void SetSubject(const char*);
 	void SetSenderName(const char*);
 	void SetSenderMail(const char*);
 	void SetReplyTo(const char*);
+	void SetReadReceipt(bool requestReceipt=true);
 	void SetXMailer(const char*);
 	void SetLogin(const char*);
 	void SetPassword(const char*);
@@ -212,8 +226,10 @@ private:
 	std::string m_sMailFrom;
 	std::string m_sNameFrom;
 	std::string m_sSubject;
+	std::string m_sCharSet;
 	std::string m_sXMailer;
 	std::string m_sReplyTo;
+	bool m_bReadReceipt;
 	std::string m_sIPAddr;
 	std::string m_sLogin;
 	std::string m_sPassword;
