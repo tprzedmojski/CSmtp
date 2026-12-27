@@ -1336,7 +1336,7 @@ void CSmtp::SetXPriority(CSmptXPriority priority)
 ////////////////////////////////////////////////////////////////////////////////
 void CSmtp::SetReplyTo(const char *ReplyTo)
 {
-	m_sReplyTo.erase();
+	//m_sReplyTo.erase();
 	m_sReplyTo.insert(0,ReplyTo);
 }
 
