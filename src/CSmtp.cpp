@@ -21,6 +21,17 @@
 // PLAIN, CRAM-MD5 and DIGESTMD5 authentication added by David Johns
 //
 // Revision History:
+// - Version 2.4: Updated with fixes reported as of 22 Oct 2015
+//     > Fixed issues with files being left opened and buffer not being deleted if an error occurs as discussed here: http://www.codeproject.com/Messages/4651730/Re-File-attachment.aspx
+//       - Thanks to Josep Solà
+//     > Fixed issue with opening attachments as discussed here: http://www.codeproject.com/Messages/4640325/File-path-mistakenly-ommitted-from-file-name-when-.aspx
+//       - Thanks to Graham
+//     > Fixed potential memory leak as discussed here: http://www.codeproject.com/Messages/5010012/Memory-leaks.aspx
+//       - Thanks to LahPo
+//     > Made total message size limit larger as recommended here: http://stackoverflow.com/questions/22426686/csmtp-wont-send-an-e-mail-attachment-but-without-the-attachment-it-works-fine/28333737#28333737
+//       - Thanks to Stanislav
+//     > Fixed an issue with incomplete attachment file paths as discussed here: http://www.codeproject.com/Messages/5127588/Re-Attachment-does-not-come.aspx
+//       - Thanks to Member 11508846 and Member 11887128
 // - Version 2.3: Updated with fixes reported as of 17 Aug 2013
 //     > Removed Bcc header so that recipients don't see who it was Bcc'd to as discussed here: http://www.codeproject.com/Messages/4633562/Bcc-and-mail-header.aspx
 //       - Thanks to o15s19
@@ -573,6 +584,7 @@ void CSmtp::Send()
 				throw ECSmtp(ECSmtp::MSG_TOO_BIG);
 
 			fclose(hFile);
+			hFile=NULL;
 		}
 
 		// ***** SENDING E-MAIL *****
@@ -644,9 +656,9 @@ void CSmtp::Send()
 #else
 			pos = Attachments[FileId].find_last_of("/");
 #endif
-			if(pos == string::npos) continue;
+			if(pos == string::npos) FileName = Attachments[FileId];
+			else FileName = Attachments[FileId].substr(pos+1);
 
-            FileName = Attachments[FileId].substr(pos+1);
             //RFC 2047 - Use UTF-8 charset,base64 encode.
             EncodedFileName = "=?UTF-8?B?";
             EncodedFileName += base64_encode((unsigned char *) FileName.c_str(), FileName.size());
@@ -665,7 +677,7 @@ void CSmtp::Send()
 			SendData(pEntry);
 
 			// opening the file:
-			hFile = fopen(FileName.c_str(), "rb");
+			hFile = fopen(Attachments[FileId].c_str(), "rb");
 			if(hFile == NULL)
 				throw ECSmtp(ECSmtp::FILE_NOT_EXIST);
 			
@@ -693,8 +705,10 @@ void CSmtp::Send()
 				SendData(pEntry); // FileBuf, FileName, fclose(hFile);
 			}
 			fclose(hFile);
+			hFile=NULL;
 		}
 		delete[] FileBuf;
+		FileBuf=NULL;
 		
 		// sending last message block (if there is one or more attachments)
 		if(Attachments.size())
@@ -711,6 +725,8 @@ void CSmtp::Send()
 	}
 	catch(const ECSmtp&)
 	{
+		if(hFile) fclose(hFile);
+		if(FileBuf) delete[] FileBuf;
 		DisconnectRemoteServer();
 		throw;
 	}
@@ -2417,6 +2433,7 @@ void CSmtp::CleanupOpenSSL()
 	{
 		SSL_CTX_free (m_ctx);	
 		m_ctx = NULL;
+		ERR_remove_state(0);
 		ERR_free_strings();
 		EVP_cleanup();
 		CRYPTO_cleanup_all_ex_data();
