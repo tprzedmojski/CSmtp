@@ -21,6 +21,29 @@
 // PLAIN, CRAM-MD5 and DIGESTMD5 authentication added by David Johns
 //
 // Revision History:
+// - Version 2.3: Updated with fixes reported as of 17 Aug 2013
+//     > Removed Bcc header so that recipients don't see who it was Bcc'd to as discussed here: http://www.codeproject.com/Messages/4633562/Bcc-and-mail-header.aspx
+//       - Thanks to o15s19
+//     > Fixed problem with attaching files that have unicode or reserved character filenames as discussed here: http://www.codeproject.com/Messages/4610174/Re-About-snprintf-FileName-255-Attachments-FileId-.aspx
+//       - Thanks to uni_gauldoth
+//     > Improved the method used for checking attachment file sizes as discussed here: http://www.codeproject.com/Messages/4562481/retreiving-file-size-for-attachments.aspx
+//       - Thanks to GKarRacer
+//     > Added #include <unistd.h> for linux compiles, which was required for gethostname as discussed here: http://www.codeproject.com/Messages/4551908/Works-on-Linux-CSmtp-cpp-needed-sharpinclude-unist.aspx
+//       - Thanks to jim fred
+// - Version 2.2: Updated with fixes reported as of 6 May 2013
+//     > Fixed check on MsgBody.size() as discussed here: http://www.codeproject.com/Messages/4555663/Incorrect-range-check.aspx
+//       - Thanks to GKarRacer
+//     > Moved memory allocation and checking if attachments could be opened to before the MAIL command is
+//       issued to avoid throwing errors in a place where you can't terminate the connection gracefully without
+//       the email being sent corrupted
+//     > Changed all sprintf calls to snprintf to add greater security. #define'd snprintf to sprintf_s for
+//       MSVC.  Also changed all strcpy to snprintf since that is the only way to use a secure function that
+//       is portable between standard C and MSVC since MS re-ordered the arguments between strcpy and
+//       strcpy_s
+//     > Fixed issue with SayQuit that could lead to infinite loop discussed here: http://www.codeproject.com/Messages/4451901/exception-in-SayQuit-could-lead-to-infinite-loop.aspx
+//       - Thanks to jcyangzh!
+//     > Fixed issue with AUTH PLAIN implementation discussed here: http://www.codeproject.com/Messages/4433069/looks-like-a-bug-in-plain-auth.aspx
+//       - Thanks to sbrytskyy!
 // - Version 2.1: Updated with fixes reported as of 26 Mar 2012
 //     > Fixed issue in main.cpp with referring to USE_TLS in the wrong scope discussed here: http://www.codeproject.com/Messages/4151405/Re-USE_SSL-no-member-of-CSmtp.aspx
 //       - Thanks to Alan P Brown!
@@ -75,7 +98,7 @@ Command_Entry command_list[] =
 {
 	{command_INIT,          0,     5*60,  220, ECSmtp::SERVER_NOT_RESPONDING},
 	{command_EHLO,          5*60,  5*60,  250, ECSmtp::COMMAND_EHLO},
-	{command_AUTHPLAIN,     5*60,  5*60,  334, ECSmtp::COMMAND_AUTH_PLAIN},
+	{command_AUTHPLAIN,     5*60,  5*60,  235, ECSmtp::COMMAND_AUTH_PLAIN},
 	{command_AUTHLOGIN,     5*60,  5*60,  334, ECSmtp::COMMAND_AUTH_LOGIN},
 	{command_AUTHCRAMMD5,   5*60,  5*60,  334, ECSmtp::COMMAND_AUTH_CRAMMD5},
 	{command_AUTHDIGESTMD5, 5*60,  5*60,  334, ECSmtp::COMMAND_AUTH_DIGESTMD5},
@@ -373,7 +396,7 @@ void CSmtp::AddMsgLine(const char* Text)
 ////////////////////////////////////////////////////////////////////////////////
 void CSmtp::DelMsgLine(unsigned int Line)
 {
-	if(Line > MsgBody.size())
+	if(Line >= MsgBody.size())
 		throw ECSmtp(ECSmtp::OUT_OF_MSG_RANGE);
 	MsgBody.erase(MsgBody.begin()+Line);
 }
@@ -458,25 +481,41 @@ void CSmtp::DelAttachments()
 }
 
 ////////////////////////////////////////////////////////////////////////////////
-//        NAME: AddBCCRecipient
-// DESCRIPTION: New bcc-recipient data is added i.e.: email and name. .
-//   ARGUMENTS: const char *email - mail of the bcc-recipient
-//              const char *name - name of the bccc-recipient
-// USES GLOBAL: BCCRecipients
-// MODIFIES GL: BCCRecipients, m_oError
+//        NAME: ModMsgLine
+// DESCRIPTION: Modifies a specific line of the message body
+//   ARGUMENTS: unsigned int Line - the line number to modify
+//              const char* Text - the new contents of the line
+// USES GLOBAL: MsgBody
+// MODIFIES GL: MsgBody
 //     RETURNS: void
 //      AUTHOR: Jakub Piwowarczyk
-// AUTHOR/DATE: JP 2010-01-28
-//							JP 2010-07-07
+// AUTHOR/DATE: JP 2010-07-07
 ////////////////////////////////////////////////////////////////////////////////
 void CSmtp::ModMsgLine(unsigned int Line,const char* Text)
 {
 	if(Text)
 	{
-		if(Line > MsgBody.size())
+		if(Line >= MsgBody.size())
 			throw ECSmtp(ECSmtp::OUT_OF_MSG_RANGE);
 		MsgBody.at(Line) = std::string(Text);
 	}
+}
+
+////////////////////////////////////////////////////////////////////////////////
+//        NAME: ClearMessage
+// DESCRIPTION: Clears the recipients and message body
+//   ARGUMENTS: none
+//     RETURNS: none
+//      AUTHOR: David Johns
+// AUTHOR/DATE: DRJ 2013-05-20
+////////////////////////////////////////////////////////////////////////////////
+void CSmtp::ClearMessage()
+{
+	DelRecipients();
+	DelBCCRecipients();
+	DelCCRecipients();
+	DelAttachments();
+	DelMsgLines();
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -495,9 +534,11 @@ void CSmtp::ModMsgLine(unsigned int Line,const char* Text)
 void CSmtp::Send()
 {
 	unsigned int i,rcpt_count,res,FileId;
-	char *FileBuf = NULL, *FileName = NULL;
+	char *FileBuf = NULL;
 	FILE* hFile = NULL;
 	unsigned long int FileSize,TotalSize,MsgPart;
+	string FileName,EncodedFileName;
+	string::size_type pos;
 
 	// ***** CONNECTING TO SMTP SERVER *****
 
@@ -509,13 +550,38 @@ void CSmtp::Send()
 	}
 
 	try{
+		//Allocate memory
+		if((FileBuf = new char[55]) == NULL)
+			throw ECSmtp(ECSmtp::LACK_OF_MEMORY);
+
+		//Check that any attachments specified can be opened
+		TotalSize = 0;
+		for(FileId=0;FileId<Attachments.size();FileId++)
+		{
+			// opening the file:
+			hFile = fopen(Attachments[FileId].c_str(), "rb");
+			if(hFile == NULL)
+				throw ECSmtp(ECSmtp::FILE_NOT_EXIST);
+			
+			// checking file size:
+			fseek(hFile, 0, SEEK_END);
+			FileSize = ftell(hFile);
+			TotalSize += FileSize;
+
+			// sending the file:
+			if(TotalSize/1024 > MSG_SIZE_IN_MB*1024)
+				throw ECSmtp(ECSmtp::MSG_TOO_BIG);
+
+			fclose(hFile);
+		}
+
 		// ***** SENDING E-MAIL *****
 		
 		// MAIL <SP> FROM:<reverse-path> <CRLF>
 		if(!m_sMailFrom.size())
 			throw ECSmtp(ECSmtp::UNDEF_MAIL_FROM);
 		Command_Entry* pEntry = FindCommandEntry(command_MAILFROM);
-		sprintf(SendBuf, "MAIL FROM:<%s>\r\n", m_sMailFrom.c_str());
+		snprintf(SendBuf, BUFFER_SIZE, "MAIL FROM:<%s>\r\n", m_sMailFrom.c_str());
 		SendData(pEntry);
 		ReceiveResponse(pEntry);
 
@@ -525,28 +591,28 @@ void CSmtp::Send()
 		pEntry = FindCommandEntry(command_RCPTTO);
 		for(i=0;i<Recipients.size();i++)
 		{
-			sprintf(SendBuf, "RCPT TO:<%s>\r\n", (Recipients.at(i).Mail).c_str());
+			snprintf(SendBuf, BUFFER_SIZE, "RCPT TO:<%s>\r\n", (Recipients.at(i).Mail).c_str());
 			SendData(pEntry);
 			ReceiveResponse(pEntry);
 		}
 
 		for(i=0;i<CCRecipients.size();i++)
 		{
-			sprintf(SendBuf, "RCPT TO:<%s>\r\n", (CCRecipients.at(i).Mail).c_str());
+			snprintf(SendBuf, BUFFER_SIZE, "RCPT TO:<%s>\r\n", (CCRecipients.at(i).Mail).c_str());
 			SendData(pEntry);
 			ReceiveResponse(pEntry);
 		}
 
 		for(i=0;i<BCCRecipients.size();i++)
 		{
-			sprintf(SendBuf, "RCPT TO:<%s>\r\n", (BCCRecipients.at(i).Mail).c_str());
+			snprintf(SendBuf, BUFFER_SIZE, "RCPT TO:<%s>\r\n", (BCCRecipients.at(i).Mail).c_str());
 			SendData(pEntry);
 			ReceiveResponse(pEntry);
 		}
 		
 		pEntry = FindCommandEntry(command_DATA);
 		// DATA <CRLF>
-		strcpy(SendBuf, "DATA\r\n");
+		snprintf(SendBuf, BUFFER_SIZE, "DATA\r\n");
 		SendData(pEntry);
 		ReceiveResponse(pEntry);
 		
@@ -560,100 +626,86 @@ void CSmtp::Send()
 		{
 			for(i=0;i<GetMsgLines();i++)
 			{
-				sprintf(SendBuf,"%s\r\n",GetMsgLineText(i));
+				snprintf(SendBuf, BUFFER_SIZE, "%s\r\n",GetMsgLineText(i));
 				SendData(pEntry);
 			}
 		}
 		else
 		{
-			sprintf(SendBuf,"%s\r\n"," ");
+			snprintf(SendBuf, BUFFER_SIZE, "%s\r\n"," ");
 			SendData(pEntry);
 		}
 
 		// next goes attachments (if they are)
-		if((FileBuf = new char[55]) == NULL)
-			throw ECSmtp(ECSmtp::LACK_OF_MEMORY);
-
-		if((FileName = new char[255]) == NULL)
-			throw ECSmtp(ECSmtp::LACK_OF_MEMORY);
-
-		TotalSize = 0;
 		for(FileId=0;FileId<Attachments.size();FileId++)
 		{
-			strcpy(FileName,Attachments[FileId].c_str());
+#ifndef LINUX
+			pos = Attachments[FileId].find_last_of("\\");
+#else
+			pos = Attachments[FileId].find_last_of("/");
+#endif
+			if(pos == string::npos) continue;
 
-			sprintf(SendBuf,"--%s\r\n",BOUNDARY_TEXT);
-			strcat(SendBuf,"Content-Type: application/x-msdownload; name=\"");
-#ifndef LINUX
-			strcat(SendBuf,&FileName[Attachments[FileId].find_last_of("\\") + 1]);
-#else
-			strcat(SendBuf,&FileName[Attachments[FileId].find_last_of("/") + 1]);
-#endif
-			strcat(SendBuf,"\"\r\n");
-			strcat(SendBuf,"Content-Transfer-Encoding: base64\r\n");
-			strcat(SendBuf,"Content-Disposition: attachment; filename=\"");
-#ifndef LINUX
-			strcat(SendBuf,&FileName[Attachments[FileId].find_last_of("\\") + 1]);
-#else
-			strcat(SendBuf,&FileName[Attachments[FileId].find_last_of("/") + 1]);
-#endif
-			strcat(SendBuf,"\"\r\n");
-			strcat(SendBuf,"\r\n");
+            FileName = Attachments[FileId].substr(pos+1);
+            //RFC 2047 - Use UTF-8 charset,base64 encode.
+            EncodedFileName = "=?UTF-8?B?";
+            EncodedFileName += base64_encode((unsigned char *) FileName.c_str(), FileName.size());
+            EncodedFileName += "?=";
+
+			snprintf(SendBuf, BUFFER_SIZE, "--%s\r\n", BOUNDARY_TEXT);
+			strcat(SendBuf, "Content-Type: application/x-msdownload; name=\"");
+			strcat(SendBuf, EncodedFileName.c_str());
+			strcat(SendBuf, "\"\r\n");
+			strcat(SendBuf, "Content-Transfer-Encoding: base64\r\n");
+			strcat(SendBuf, "Content-Disposition: attachment; filename=\"");
+			strcat(SendBuf, EncodedFileName.c_str());
+			strcat(SendBuf, "\"\r\n");
+			strcat(SendBuf, "\r\n");
 
 			SendData(pEntry);
 
 			// opening the file:
-			hFile = fopen(FileName,"rb");
+			hFile = fopen(FileName.c_str(), "rb");
 			if(hFile == NULL)
 				throw ECSmtp(ECSmtp::FILE_NOT_EXIST);
 			
-			// checking file size:
-			FileSize = 0;
-			while(!feof(hFile))
-				FileSize += fread(FileBuf,sizeof(char),54,hFile);
-			TotalSize += FileSize;
+			// get file size:
+			fseek(hFile, 0, SEEK_END);
+			FileSize = ftell(hFile);
+			fseek (hFile,0,SEEK_SET);
 
-			// sending the file:
-			if(TotalSize/1024 > MSG_SIZE_IN_MB*1024)
-				throw ECSmtp(ECSmtp::MSG_TOO_BIG);
-			else
+			MsgPart = 0;
+			for(i=0;i<FileSize/54+1;i++)
 			{
-				fseek (hFile,0,SEEK_SET);
-
-				MsgPart = 0;
-				for(i=0;i<FileSize/54+1;i++)
-				{
-					res = fread(FileBuf,sizeof(char),54,hFile);
-					MsgPart ? strcat(SendBuf,base64_encode(reinterpret_cast<const unsigned char*>(FileBuf),res).c_str())
-							  : strcpy(SendBuf,base64_encode(reinterpret_cast<const unsigned char*>(FileBuf),res).c_str());
-					strcat(SendBuf,"\r\n");
-					MsgPart += res + 2;
-					if(MsgPart >= BUFFER_SIZE/2)
-					{ // sending part of the message
-						MsgPart = 0;
-						SendData(pEntry); // FileBuf, FileName, fclose(hFile);
-					}
-				}
-				if(MsgPart)
-				{
+				res = fread(FileBuf,sizeof(char),54,hFile);
+				MsgPart ? strcat(SendBuf,base64_encode(reinterpret_cast<const unsigned char*>(FileBuf),res).c_str())
+							: strcpy(SendBuf,base64_encode(reinterpret_cast<const unsigned char*>(FileBuf),res).c_str());
+				strcat(SendBuf,"\r\n");
+				MsgPart += res + 2;
+				if(MsgPart >= BUFFER_SIZE/2)
+				{ // sending part of the message
+					MsgPart = 0;
 					SendData(pEntry); // FileBuf, FileName, fclose(hFile);
 				}
+			}
+			if(MsgPart)
+			{
+				SendData(pEntry); // FileBuf, FileName, fclose(hFile);
 			}
 			fclose(hFile);
 		}
 		delete[] FileBuf;
-		delete[] FileName;
 		
 		// sending last message block (if there is one or more attachments)
 		if(Attachments.size())
 		{
-			sprintf(SendBuf,"\r\n--%s--\r\n",BOUNDARY_TEXT);
+			snprintf(SendBuf, BUFFER_SIZE, "\r\n--%s--\r\n",BOUNDARY_TEXT);
 			SendData(pEntry);
 		}
 		
 		pEntry = FindCommandEntry(command_DATAEND);
 		// <CRLF> . <CRLF>
-		strcpy(SendBuf, "\r\n.\r\n");
+		snprintf(SendBuf, BUFFER_SIZE, "\r\n.\r\n");
 		SendData(pEntry);
 		ReceiveResponse(pEntry);
 	}
@@ -842,43 +894,44 @@ bool CSmtp::ConnectRemoteServer(const char* szServer, const unsigned short nPort
 			if(IsKeywordSupported(RecvBuf, "LOGIN") == true)
 			{
 				pEntry = FindCommandEntry(command_AUTHLOGIN);
-				strcpy(SendBuf, "AUTH LOGIN\r\n");
+				snprintf(SendBuf, BUFFER_SIZE, "AUTH LOGIN\r\n");
 				SendData(pEntry);
 				ReceiveResponse(pEntry);
 
 				// send login:
 				std::string encoded_login = base64_encode(reinterpret_cast<const unsigned char*>(m_sLogin.c_str()),m_sLogin.size());
 				pEntry = FindCommandEntry(command_USER);
-				sprintf(SendBuf,"%s\r\n",encoded_login.c_str());
+				snprintf(SendBuf, BUFFER_SIZE, "%s\r\n",encoded_login.c_str());
 				SendData(pEntry);
 				ReceiveResponse(pEntry);
 				
 				// send password:
 				std::string encoded_password = base64_encode(reinterpret_cast<const unsigned char*>(m_sPassword.c_str()),m_sPassword.size());
 				pEntry = FindCommandEntry(command_PASSWORD);
-				sprintf(SendBuf,"%s\r\n",encoded_password.c_str());
+				snprintf(SendBuf, BUFFER_SIZE, "%s\r\n",encoded_password.c_str());
 				SendData(pEntry);
 				ReceiveResponse(pEntry);
 			}
 			else if(IsKeywordSupported(RecvBuf, "PLAIN") == true)
 			{
 				pEntry = FindCommandEntry(command_AUTHPLAIN);
-				sprintf(SendBuf, "^%s^%s", m_sLogin.c_str(), m_sPassword.c_str());
-				for(unsigned int i=0; i<strlen(SendBuf); i++)
+				snprintf(SendBuf, BUFFER_SIZE, "%s^%s^%s", m_sLogin.c_str(), m_sLogin.c_str(), m_sPassword.c_str());
+				unsigned int length = strlen(SendBuf);
+				unsigned char *ustrLogin = CharToUnsignedChar(SendBuf);
+				for(unsigned int i=0; i<length; i++)
 				{
-					if(SendBuf[i]=='^') SendBuf[i]='\0';
+					if(ustrLogin[i]==94) ustrLogin[i]=0;
 				}
-				const unsigned char *ustrLogin = CharToUnsignedChar(SendBuf);
-				std::string encoded_login = base64_encode(ustrLogin, strlen(SendBuf));
+				std::string encoded_login = base64_encode(ustrLogin, length);
 				delete[] ustrLogin;
-				sprintf(SendBuf, "AUTH PLAIN %s", encoded_login.c_str());
+				snprintf(SendBuf, BUFFER_SIZE, "AUTH PLAIN %s\r\n", encoded_login.c_str());
 				SendData(pEntry);
 				ReceiveResponse(pEntry);
 			}
 			else if(IsKeywordSupported(RecvBuf, "CRAM-MD5") == true)
 			{
 				pEntry = FindCommandEntry(command_AUTHCRAMMD5);
-				strcpy(SendBuf, "AUTH CRAM-MD5\r\n");
+				snprintf(SendBuf, BUFFER_SIZE, "AUTH CRAM-MD5\r\n");
 				SendData(pEntry);
 				ReceiveResponse(pEntry);
 
@@ -944,7 +997,7 @@ bool CSmtp::ConnectRemoteServer(const char* szServer, const unsigned short nPort
 				decoded_challenge = m_sLogin + " " + decoded_challenge;
 				encoded_challenge = base64_encode(reinterpret_cast<const unsigned char*>(decoded_challenge.c_str()),decoded_challenge.size());
 
-				sprintf(SendBuf, "%s\r\n", encoded_challenge.c_str());
+				snprintf(SendBuf, BUFFER_SIZE, "%s\r\n", encoded_challenge.c_str());
 				pEntry = FindCommandEntry(command_PASSWORD);
 				SendData(pEntry);
 				ReceiveResponse(pEntry);
@@ -952,7 +1005,7 @@ bool CSmtp::ConnectRemoteServer(const char* szServer, const unsigned short nPort
 			else if(IsKeywordSupported(RecvBuf, "DIGEST-MD5") == true)
 			{
 				pEntry = FindCommandEntry(command_DIGESTMD5);
-				strcpy(SendBuf, "AUTH DIGEST-MD5\r\n");
+				snprintf(SendBuf, BUFFER_SIZE, "AUTH DIGEST-MD5\r\n");
 				SendData(pEntry);
 				ReceiveResponse(pEntry);
 
@@ -989,10 +1042,10 @@ bool CSmtp::ConnectRemoteServer(const char* szServer, const unsigned short nPort
 
 				//Create a cnonce
 				char cnonce[17], nc[9];
-				sprintf(cnonce, "%x", (unsigned int) time(NULL));
+				snprintf(cnonce, 17, "%x", (unsigned int) time(NULL));
 
 				//Set nonce count
-				sprintf(nc, "%08d", 1);
+				snprintf(nc, 9, "%08d", 1);
 
 				//Set QOP
 				std::string qop = "auth";
@@ -1017,7 +1070,7 @@ bool CSmtp::ConnectRemoteServer(const char* szServer, const unsigned short nPort
 				//test data from RFC 2831
 				//m_sLogin = "chris";
 				//m_sPassword = "secret";
-				//strcpy(cnonce, "OA6MHXh6VqTrRk");
+				//snprintf(cnonce, 17, "OA6MHXh6VqTrRk");
 				//uri = "imap/elwood.innosoft.com";
 				//Should form the response:
 				//    charset=utf-8,username="chris",
@@ -1104,34 +1157,34 @@ bool CSmtp::ConnectRemoteServer(const char* szServer, const unsigned short nPort
 				delete[] a2;
 
 				//send the response
-				if(strstr(RecvBuf, "charset")>=0) sprintf(SendBuf, "charset=utf-8,username=\"%s\"", m_sLogin.c_str());
-				else sprintf(SendBuf, "username=\"%s\"", m_sLogin.c_str());
+				if(strstr(RecvBuf, "charset")>=0) snprintf(SendBuf, BUFFER_SIZE, "charset=utf-8,username=\"%s\"", m_sLogin.c_str());
+				else snprintf(SendBuf, BUFFER_SIZE, "username=\"%s\"", m_sLogin.c_str());
 				if(!realm.empty()){
-					sprintf(RecvBuf, ",realm=\"%s\"", realm.c_str());
+					snprintf(RecvBuf, BUFFER_SIZE, ",realm=\"%s\"", realm.c_str());
 					strcat(SendBuf, RecvBuf);
 				}
-				sprintf(RecvBuf, ",nonce=\"%s\"", nonce.c_str());
+				snprintf(RecvBuf, BUFFER_SIZE, ",nonce=\"%s\"", nonce.c_str());
 				strcat(SendBuf, RecvBuf);
-				sprintf(RecvBuf, ",nc=%s", nc);
+				snprintf(RecvBuf, BUFFER_SIZE, ",nc=%s", nc);
 				strcat(SendBuf, RecvBuf);
-				sprintf(RecvBuf, ",cnonce=\"%s\"", cnonce);
+				snprintf(RecvBuf, BUFFER_SIZE, ",cnonce=\"%s\"", cnonce);
 				strcat(SendBuf, RecvBuf);
-				sprintf(RecvBuf, ",digest-uri=\"%s\"", uri.c_str());
+				snprintf(RecvBuf, BUFFER_SIZE, ",digest-uri=\"%s\"", uri.c_str());
 				strcat(SendBuf, RecvBuf);
-				sprintf(RecvBuf, ",response=%s", decoded_challenge.c_str());
+				snprintf(RecvBuf, BUFFER_SIZE, ",response=%s", decoded_challenge.c_str());
 				strcat(SendBuf, RecvBuf);
-				sprintf(RecvBuf, ",qop=%s", qop.c_str());
+				snprintf(RecvBuf, BUFFER_SIZE, ",qop=%s", qop.c_str());
 				strcat(SendBuf, RecvBuf);
 				unsigned char *ustrDigest = CharToUnsignedChar(SendBuf);
 				encoded_challenge = base64_encode(ustrDigest, strlen(SendBuf));
 				delete[] ustrDigest;
-				sprintf(SendBuf, "%s\r\n", encoded_challenge.c_str());
+				snprintf(SendBuf, BUFFER_SIZE, "%s\r\n", encoded_challenge.c_str());
 				pEntry = FindCommandEntry(command_DIGESTMD5);
 				SendData(pEntry);
 				ReceiveResponse(pEntry);
 
 				//Send completion carraige return
-				sprintf(SendBuf, "\r\n");				
+				snprintf(SendBuf, BUFFER_SIZE, "\r\n");				
 				pEntry = FindCommandEntry(command_PASSWORD);
 				SendData(pEntry);
 				ReceiveResponse(pEntry);
@@ -1248,27 +1301,11 @@ void CSmtp::FormatHeader(char* header)
 			cc.append(">");
 		}
 	}
-
-	if(BCCRecipients.size())
-	{
-		for (i=0;i<BCCRecipients.size();i++)
-		{
-			if(i > 0)
-				bcc.append(",");
-			bcc += BCCRecipients[i].Name;
-			bcc.append("<");
-			bcc += BCCRecipients[i].Mail;
-			bcc.append(">");
-		}
-	}
 	
 	// Date: <SP> <dd> <SP> <mon> <SP> <yy> <SP> <hh> ":" <mm> ":" <ss> <SP> <zone> <CRLF>
-	sprintf(header,"Date: %d %s %d %d:%d:%d\r\n",	timeinfo->tm_mday,
-																								month[timeinfo->tm_mon],
-																								timeinfo->tm_year+1900,
-																								timeinfo->tm_hour,
-																								timeinfo->tm_min,
-																								timeinfo->tm_sec); 
+	snprintf(header, BUFFER_SIZE, "Date: %d %s %d %d:%d:%d\r\n", timeinfo->tm_mday,
+	         month[timeinfo->tm_mon], timeinfo->tm_year+1900, timeinfo->tm_hour,
+             timeinfo->tm_min, timeinfo->tm_sec); 
 	
 	// From: <SP> <sender>  <SP> "<" <sender-email> ">" <CRLF>
 	if(!m_sMailFrom.size()) throw ECSmtp(ECSmtp::UNDEF_MAIL_FROM);
@@ -1670,7 +1707,7 @@ CSmptXPriority CSmtp::GetXPriority() const
 
 const char* CSmtp::GetMsgLineText(unsigned int Line) const
 {
-	if(Line > MsgBody.size())
+	if(Line >= MsgBody.size())
 		throw ECSmtp(ECSmtp::OUT_OF_MSG_RANGE);
 	return MsgBody.at(Line).c_str();
 }
@@ -1957,7 +1994,7 @@ std::string ECSmtp::GetErrorText() const
 		case ECSmtp::SERVER_NOT_RESPONDING:
 			return "Server not responding";
 		case ECSmtp::FILE_NOT_EXIST:
-			return "File not exist";
+			return "Attachment file does not exist";
 		case ECSmtp::MSG_TOO_BIG:
 			return "Message is too big";
 		case ECSmtp::BAD_LOGIN_PASS:
@@ -1992,7 +2029,7 @@ std::string ECSmtp::GetErrorText() const
 void CSmtp::SayHello()
 {
 	Command_Entry* pEntry = FindCommandEntry(command_EHLO);
-	sprintf(SendBuf, "EHLO %s\r\n", GetLocalHostName()!=NULL ? m_sLocalHostName.c_str() : "domain");
+	snprintf(SendBuf, BUFFER_SIZE, "EHLO %s\r\n", GetLocalHostName()!=NULL ? m_sLocalHostName.c_str() : "domain");
 	SendData(pEntry);
 	ReceiveResponse(pEntry);
 	m_bConnected=true;
@@ -2004,10 +2041,10 @@ void CSmtp::SayQuit()
 	
 	Command_Entry* pEntry = FindCommandEntry(command_QUIT);
 	// QUIT <CRLF>
-	strcpy(SendBuf, "QUIT\r\n");
+	snprintf(SendBuf, BUFFER_SIZE, "QUIT\r\n");
+	m_bConnected=false;
 	SendData(pEntry);
 	ReceiveResponse(pEntry);
-	m_bConnected=false;
 }
 
 void CSmtp::StartTls()
@@ -2017,8 +2054,7 @@ void CSmtp::StartTls()
 		throw ECSmtp(ECSmtp::STARTTLS_NOT_SUPPORTED);
 	}
 	Command_Entry* pEntry = FindCommandEntry(command_STARTTLS);
-	//strcpy_s(SendBuf, BUFFER_SIZE, "STARTTLS\r\n");
-	strcpy(SendBuf, "STARTTLS\r\n");
+	snprintf(SendBuf, BUFFER_SIZE, "STARTTLS\r\n");
 	SendData(pEntry);
 	ReceiveResponse(pEntry);
 
@@ -2191,8 +2227,7 @@ void CSmtp::ReceiveResponse(Command_Entry* pEntry)
 			}
 		}
 	}
-	//strcpy_s(RecvBuf, BUFFER_SIZE, line.c_str());
-	strcpy(RecvBuf, line.c_str());
+	snprintf(RecvBuf, BUFFER_SIZE, line.c_str());
 	OutputDebugStringA(RecvBuf);
 	if(reply_code != pEntry->valid_reply_code)
 	{

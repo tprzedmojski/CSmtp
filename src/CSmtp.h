@@ -21,6 +21,7 @@
 	#include <errno.h>
 	#include <stdio.h>
 	#include <iostream>
+	#include <unistd.h>
 
 	#include <openssl/ssl.h>
 
@@ -50,6 +51,12 @@
 
 	//Add "openssl-0.9.8l\inc32" to Additional Include Directories
 	#include "openssl\ssl.h"
+
+	#if _MSC_VER < 1400
+		#define snprintf _snprintf
+	#else
+		#define snprintf sprintf_s
+	#endif
 #endif
 
 #include "md5.h"
@@ -182,6 +189,7 @@ public:
 	void AddCCRecipient(const char *email, const char *name=NULL);    
 	void AddAttachment(const char *path);   
 	void AddMsgLine(const char* text);
+	void ClearMessage();
 	bool ConnectRemoteServer(const char* szServer, const unsigned short nPort_=0,
 							 SMTP_SECURITY_TYPE securityType=DO_NOT_SET,
 		                     bool authenticate=true, const char* login=NULL,
